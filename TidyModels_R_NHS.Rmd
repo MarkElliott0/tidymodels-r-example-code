@@ -1,0 +1,288 @@
+---
+title: "Tidymodels_in_R"
+author: "Mark Elliott"
+date: "2026-01-03"
+output: html_document
+---
+Code produced in collaboration with Google Gemini
+
+Code to run regression and XGBoost using TidyModels in R 
+
+Uses the a&e attendances data from the NHSR dataset package - https://github.com/nhs-r-community/NHSRdatasets
+
+First Step - Load libraries and the dataset
+
+```{r}
+# Install packages if needed
+install.packages(c("tidymodels", "NHSRdatasets", "tidyverse"))
+
+library(tidymodels)
+library(NHSRdatasets)
+library(tidyverse)
+
+# Load the A&E attendance data
+data("ae_attendances")
+
+# Preview the data
+glimpse(ae_attendances)
+```
+
+Splitting the dataset 
+
+```{r}
+set.seed(123)
+
+# Split data: 75% for training, 25% for testing
+ae_split <- initial_split(ae_attendances, prop = 0.75, strata = admissions)
+ae_train <- training(ae_split)
+ae_test  <- testing(ae_split)
+
+```
+
+
+Feature engineering using recipe 
+
+```{r recipe}
+ae_recipe <- recipe(admissions ~ attendances + type, data = ae_train) %>%
+  # Handle the 'type' factor if it isn't already
+  step_novel(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  # Log transform attendances and admissions (adding 1 to avoid log(0))
+  step_log(attendances, admissions, offset = 1) %>%
+  step_zv(all_predictors())
+
+# Preview the processed data
+summary(ae_recipe)
+```
+
+Model specification and workflow 
+
+```{r}
+# Define the model engine (Ordinary Least Squares)
+lm_spec <- linear_reg() %>%
+  set_engine("lm") %>%
+  set_mode("regression")
+
+# Create a workflow to bundle the recipe and model
+ae_workflow <- workflow() %>%
+  add_recipe(ae_recipe) %>%
+  add_model(lm_spec)
+```
+
+
+Training and evaluation 
+
+```{r}
+# Fit the model to the training data and evaluate on test data
+ae_fit <- last_fit(ae_workflow, ae_split)
+
+# View performance metrics (RMSE and R-squared)
+collect_metrics(ae_fit)
+
+# Extract predictions for visualization
+ae_results <- collect_predictions(ae_fit)
+
+# Plot actual vs. predicted values
+ggplot(ae_results, aes(x = admissions, y = .pred)) +
+  geom_point(alpha = 0.4, color = "midnightblue") +
+  geom_abline(lty = 2, color = "red") +
+  labs(
+    title = "Actual vs. Predicted A&E Admissions (Log Scale)",
+    x = "Actual Admissions (log)",
+    y = "Predicted Admissions (log)"
+  ) +
+  theme_minimal()
+```
+Define an XGBoost model
+
+```{r}
+# Define the XGBoost model specification
+xgb_spec <- boost_tree(
+  trees = 1000, 
+  tree_depth = 5, 
+  min_n = 10, 
+  loss_reduction = 0.01, 
+  learn_rate = 0.01
+) %>% 
+  set_engine("xgboost") %>% 
+  set_mode("regression")
+```
+
+Updated recipe 
+
+```{r}
+xgb_recipe <- recipe(admissions ~ attendances + type, data = ae_train) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors())
+```
+
+Re-run the workflow 
+
+```{r}
+# Create the XGBoost workflow
+xgb_workflow <- workflow() %>%
+  add_recipe(xgb_recipe) %>%
+  add_model(xgb_spec)
+
+# Fit and evaluate
+xgb_res <- last_fit(xgb_workflow, ae_split)
+
+# Compare metrics with the previous linear model
+collect_metrics(xgb_res)
+```
+
+
+Variable importance 
+
+```{r}
+library(vip)
+
+xgb_workflow %>%
+  fit(data = ae_train) %>%
+  extract_fit_parsnip() %>%
+  vip(geom = "point")
+```
+
+Tune hyperparameters 
+
+```{r}
+xgb_tune_spec <- boost_tree(
+  trees = 1000,
+  tree_depth = tune(),      # How deep each tree can go
+  min_n = tune(),           # Min data points per node
+  learn_rate = tune(),      # Step size shrinkage
+  loss_reduction = tune()   # Minimum loss to make a split
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+```
+
+Create cross-validation folds 
+
+```{r}
+set.seed(456)
+# Create 5-fold cross-validation
+ae_folds <- vfold_cv(ae_train, v = 5, strata = admissions)
+```
+
+Define the tuning grid 
+
+```{r}
+# Generate a grid of 20 candidate parameter combinations
+xgb_grid <- grid_latin_hypercube(
+  tree_depth(),
+  min_n(),
+  learn_rate(),
+  loss_reduction(),
+  size = 20 
+)
+```
+
+
+Run the tuning process 
+
+```{r}
+# Update workflow with the tunable spec
+tune_workflow <- workflow() %>%
+  add_recipe(xgb_recipe) %>%
+  add_model(xgb_tune_spec)
+
+# Execute tuning
+tune_results <- tune_grid(
+  tune_workflow,
+  resamples = ae_folds,
+  grid = xgb_grid,
+  control = control_grid(save_pred = TRUE)
+)
+```
+
+
+Finalise the model 
+
+```{r}
+# Show the top 5 results based on Root Mean Squared Error (RMSE)
+show_best(tune_results, metric = "rmse")
+
+# Select the very best one
+best_params <- select_best(tune_results, metric = "rmse")
+
+# Plug these parameters back into the workflow
+final_xgb_wf <- finalize_workflow(tune_workflow, best_params)
+
+# Perform one last fit on the FULL training set and evaluate on the test set
+final_fit <- last_fit(final_xgb_wf, ae_split)
+
+# View final performance
+collect_metrics(final_fit)
+```
+
+
+Basic tuning plot 
+
+```{r}
+# Visualize the performance of all parameter combinations
+autoplot(tune_results) +
+  theme_light() +
+  labs(
+    title = "XGBoost Tuning Results",
+    subtitle = "Higher R-squared and lower RMSE indicate better performance"
+  )
+```
+
+
+Visualising top performers - coordinate plot
+
+```{r}
+tune_results %>%
+  collect_metrics() %>%
+  filter(.metric == "rmse") %>%
+  mutate(learn_rate = factor(learn_rate)) %>%
+  ggplot(aes(x = tree_depth, y = mean, color = learn_rate)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point() +
+  labs(y = "Mean RMSE", title = "RMSE by Tree Depth and Learning Rate") +
+  theme_minimal()
+```
+
+Visualising the final predictions (observed vs predicted)
+
+```{r}
+# Extract predictions from the final fit
+final_predictions <- collect_predictions(final_fit)
+
+# Plot Observed vs Predicted
+ggplot(final_predictions, aes(x = admissions, y = .pred)) +
+  geom_point(alpha = 0.5, color = "darkcyan") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+  coord_obs_pred() + # Standardizes the axes for regression
+  labs(
+    title = "Tuned XGBoost: Observed vs. Predicted NHS Admissions",
+    x = "Actual Admissions (log scale)",
+    y = "Predicted Admissions (log scale)"
+  ) +
+  theme_minimal()
+```
+
+
+Variable importance - post tuning 
+
+```{r}
+library(vip)
+
+final_fit %>%
+  extract_fit_parsnip() %>%
+  vip(num_features = 10, geom = "col") +
+  labs(title = "Feature Importance for NHS Admissions Model") +
+  theme_minimal()
+```
+
+
+Summary of Visuals
+autoplot(tune_results): Best for seeing the "big picture" of how parameters interact.
+
+coord_obs_pred(): Best for assessing if the model is biased (e.g., does it consistently under-predict high-volume days?).
+
+vip(): Best for explaining the model to stakeholders (e.g., "The type of department is the strongest predictor of admissions").
+
+Continue further analysis using additional datasets - case and incident management data. 
+
